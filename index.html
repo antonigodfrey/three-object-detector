@@ -28,6 +28,12 @@
     <div class="workbench">
       <section class="tools" aria-label="Image and detector controls">
         <label for="detector">Detector</label><select id="detector" disabled></select>
+        <div class="camera-controls">
+        <button type="button" id="camera-start" disabled>Start camera</button>
+        <button type="button" id="camera-stop" hidden>Stop camera</button>
+        <button type="button" id="camera-save" hidden>Save snapshot</button>
+        </div>
+        <video id="camera-video" playsinline muted hidden></video>
         <label for="photo">Your photo</label>
         <input type="file" id="photo" accept="image/jpeg,image/png,image/webp">
         <p class="small" id="file-name">JPG, PNG or WebP</p>
