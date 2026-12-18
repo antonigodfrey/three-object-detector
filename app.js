@@ -9,11 +9,25 @@ let currentUser = null;
 let currentRole = "user";
 let lastDetectionId = null;
 
+let cameraStream = null;
+let cameraRunning = false;
+let cameraLoopId = null;
+let latestCameraBoxes = [];
+let latestCameraMs = 0;
+
+function setCameraLock() {
+  const hasModels = models.length > 0;
+  if ($("camera-start")) $("camera-start").disabled = busy || !hasModels || cameraRunning;
+  if ($("camera-stop")) $("camera-stop").hidden = !cameraRunning;
+  if ($("camera-save")) $("camera-save").hidden = !cameraRunning;
+}
+
 function lock() {
   controls.disabled = busy || !models.length;
   picker.disabled = $("confidence").disabled = busy;
   $("detect").disabled = busy || !models.length || !photo;
   $("samples").querySelectorAll("button").forEach(button => button.disabled = busy);
+  setCameraLock();
 }
 
 const palette = ["#ffb323","#35dca1","#6cc5ff","#e98cff","#ff8e79"];
@@ -57,6 +71,8 @@ function display(boxes) {
   }
 }
 async function loadPhoto(url, description, isObjectURL = false) {
+  if (cameraRunning) stopCamera();
+  sourceType = "upload";
   const ticket = ++imageTicket;
   photo = null; preview.hidden = true; $("empty").hidden = false; display([]); lock();
   try {
@@ -228,6 +244,144 @@ function bindAuthAndFeedback() {
   }
 }
 
+function drawVideoFrameWithBoxes(video, boxes) {
+  const ratio = Math.min(1, 1280 / Math.max(video.videoWidth || 1, video.videoHeight || 1));
+  preview.width = Math.max(1, Math.round((video.videoWidth || 640) * ratio));
+  preview.height = Math.max(1, Math.round((video.videoHeight || 480) * ratio));
+  const ctx = preview.getContext("2d");
+  ctx.drawImage(video, 0, 0, preview.width, preview.height);
+
+  const sx = preview.width / (video.videoWidth || 1);
+  const sy = preview.height / (video.videoHeight || 1);
+  const font = Math.max(14, Math.round(Math.max(preview.width, preview.height) / 36));
+  ctx.font = "bold " + font + "px sans-serif";
+  ctx.lineWidth = Math.max(3, font / 5);
+
+  $("list").replaceChildren();
+  $("count").textContent = boxes.length + (boxes.length === 1 ? " object" : " objects");
+
+  for (const box of boxes) {
+    const ink = color(box.label);
+    const percent = Math.round(box.score * 100) + "%";
+    const text = box.label + " " + percent;
+    const x = box.left * sx;
+    const y = box.top * sy;
+    ctx.strokeStyle = ink;
+    ctx.strokeRect(x, y, (box.right - box.left) * sx, (box.bottom - box.top) * sy);
+
+    const textWidth = ctx.measureText(text).width + 10;
+    const tx = Math.max(0, Math.min(x, preview.width - textWidth));
+    const ty = Math.max(0, y - font - 7);
+    ctx.fillStyle = ink;
+    ctx.fillRect(tx, ty, textWidth, font + 6);
+    ctx.fillStyle = "#132c25";
+    ctx.fillText(text, tx + 5, ty + font);
+
+    const li = document.createElement("li");
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    dot.style.backgroundColor = ink;
+    const score = document.createElement("strong");
+    score.textContent = percent;
+    li.append(dot, document.createTextNode(box.label), score);
+    $("list").append(li);
+  }
+}
+
+async function startCamera() {
+  if (cameraRunning || !models.length) return;
+  const video = $("camera-video");
+  if (!navigator.mediaDevices?.getUserMedia) {
+    $("status").textContent = "Camera API is unavailable in this browser. Use HTTPS or upload an image.";
+    return;
+  }
+  try {
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" } },
+      audio: false
+    });
+    video.srcObject = cameraStream;
+    await video.play();
+    cameraRunning = true;
+    sourceType = "camera";
+    photo = null;
+    $("empty").hidden = true;
+    preview.hidden = false;
+    setCameraLock();
+    $("status").textContent = "Camera live. Detecting frames…";
+    runCameraFrame();
+  } catch (err) {
+    stopCamera();
+    const denied = err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError";
+    $("status").textContent = denied
+      ? "Camera permission was denied. Allow camera access in browser site settings to use live detection."
+      : "Could not start camera: " + (err?.message || "unknown error");
+  }
+}
+
+function stopCamera() {
+  cameraRunning = false;
+  if (cameraLoopId) {
+    cancelAnimationFrame(cameraLoopId);
+    cameraLoopId = null;
+  }
+  if (cameraStream) {
+    cameraStream.getTracks().forEach(track => track.stop());
+    cameraStream = null;
+  }
+  const video = $("camera-video");
+  if (video) video.srcObject = null;
+  setCameraLock();
+  $("status").textContent = "Camera stopped.";
+}
+
+async function runCameraFrame() {
+  if (!cameraRunning) return;
+  const video = $("camera-video");
+  if (video.readyState >= 2 && !busy) {
+    busy = true;
+    const isBatch = controls.value === "*";
+    const selection = isBatch ? models : models.filter(m => m.id === controls.value);
+    const threshold = Number($("confidence").value) / 100;
+    const t0 = performance.now();
+    try {
+      const boxes = [];
+      for (const model of selection) {
+        boxes.push(...await Detector.run(video, model, threshold));
+      }
+      boxes.sort((a, b) => b.score - a.score);
+      latestCameraBoxes = boxes;
+      latestCameraMs = performance.now() - t0;
+      drawVideoFrameWithBoxes(video, boxes);
+      $("status").textContent = `Live camera (${Math.round(latestCameraMs)} ms) — ${boxes.length} objects.`;
+    } catch (err) {
+      $("status").textContent = "Live frame error: " + err.message;
+    } finally {
+      busy = false;
+    }
+  }
+  if (cameraRunning) {
+    cameraLoopId = requestAnimationFrame(runCameraFrame);
+  }
+}
+
+function bindCameraControls() {
+  $("camera-start")?.addEventListener("click", startCamera);
+  $("camera-stop")?.addEventListener("click", stopCamera);
+  $("camera-save")?.addEventListener("click", async () => {
+    if (!currentUser) {
+      $("status").textContent = "Sign in to save a camera snapshot.";
+      return;
+    }
+    const isBatch = controls.value === "*";
+    const modelId = isBatch ? "all-detectors" : controls.value;
+    const threshold = Number($("confidence").value) / 100;
+    sourceType = "camera";
+    const savedId = await saveDetection(modelId, threshold, latestCameraMs, latestCameraBoxes);
+    if (savedId) $("status").textContent = "Camera snapshot saved to history.";
+  });
+}
+
 picker.addEventListener("change", () => {
   const file = picker.files[0];
   if (file) {
@@ -269,6 +423,7 @@ $("detect").addEventListener("click", async () => {
 });
 async function start() {
   bindAuthAndFeedback();
+  bindCameraControls();
   await initSupabase();
   try {
     if (!globalThis.ort) throw new Error("Browser runtime missing from /vendor/.");
