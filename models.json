@@ -1,0 +1,29 @@
+[
+  {
+    "id": "beyblade",
+    "title": "Beyblade",
+    "file": "/models/beyblade.onnx",
+    "size": 320,
+    "labels": [
+      "beyblade"
+    ]
+  },
+  {
+    "id": "pillow",
+    "title": "Pillow",
+    "file": "/models/pillow.onnx",
+    "size": 320,
+    "labels": [
+      "pillow"
+    ]
+  },
+  {
+    "id": "teddy-bear",
+    "title": "Teddy Bear",
+    "file": "/models/teddy-bear.onnx",
+    "size": 320,
+    "labels": [
+      "teddy_bear"
+    ]
+  }
+]
