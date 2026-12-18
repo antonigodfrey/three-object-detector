@@ -12,12 +12,14 @@ let lastDetectionId = null;
 let cameraStream = null;
 let cameraRunning = false;
 let cameraLoopId = null;
+let cameraToken = 0;
 let latestCameraBoxes = [];
 let latestCameraMs = 0;
+const frameCanvas = document.createElement("canvas");
 
 function setCameraLock() {
   const hasModels = models.length > 0;
-  if ($("camera-start")) $("camera-start").disabled = busy || !hasModels || cameraRunning;
+  if ($("camera-start")) $("camera-start").disabled = !hasModels || cameraRunning;
   if ($("camera-stop")) $("camera-stop").hidden = !cameraRunning;
   if ($("camera-save")) $("camera-save").hidden = !cameraRunning;
 }
@@ -244,6 +246,18 @@ function bindAuthAndFeedback() {
   }
 }
 
+function captureVideoFrame(video) {
+  const w = video.videoWidth || 640;
+  const h = video.videoHeight || 480;
+  if (frameCanvas.width !== w || frameCanvas.height !== h) {
+    frameCanvas.width = w;
+    frameCanvas.height = h;
+  }
+  const ctx = frameCanvas.getContext("2d");
+  ctx.drawImage(video, 0, 0, w, h);
+  return frameCanvas;
+}
+
 function drawVideoFrameWithBoxes(video, boxes) {
   const ratio = Math.min(1, 1280 / Math.max(video.videoWidth || 1, video.videoHeight || 1));
   preview.width = Math.max(1, Math.round((video.videoWidth || 640) * ratio));
@@ -295,11 +309,17 @@ async function startCamera() {
     $("status").textContent = "Camera API is unavailable in this browser. Use HTTPS or upload an image.";
     return;
   }
+  const token = ++cameraToken;
   try {
     cameraStream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: { ideal: "environment" } },
       audio: false
     });
+    if (token !== cameraToken) {
+      cameraStream.getTracks().forEach(track => track.stop());
+      cameraStream = null;
+      return;
+    }
     video.srcObject = cameraStream;
     await video.play();
     cameraRunning = true;
@@ -307,9 +327,9 @@ async function startCamera() {
     photo = null;
     $("empty").hidden = true;
     preview.hidden = false;
-    setCameraLock();
+    lock();
     $("status").textContent = "Camera live. Detecting frames…";
-    runCameraFrame();
+    cameraLoopId = requestAnimationFrame(() => runCameraFrame(token));
   } catch (err) {
     stopCamera();
     const denied = err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError";
@@ -320,7 +340,9 @@ async function startCamera() {
 }
 
 function stopCamera() {
+  cameraToken++;
   cameraRunning = false;
+  busy = false;
   if (cameraLoopId) {
     cancelAnimationFrame(cameraLoopId);
     cameraLoopId = null;
@@ -330,13 +352,16 @@ function stopCamera() {
     cameraStream = null;
   }
   const video = $("camera-video");
-  if (video) video.srcObject = null;
-  setCameraLock();
+  if (video) {
+    video.pause();
+    video.srcObject = null;
+  }
+  lock();
   $("status").textContent = "Camera stopped.";
 }
 
-async function runCameraFrame() {
-  if (!cameraRunning) return;
+async function runCameraFrame(token) {
+  if (!cameraRunning || token !== cameraToken) return;
   const video = $("camera-video");
   if (video.readyState >= 2 && !busy) {
     busy = true;
@@ -345,110 +370,24 @@ async function runCameraFrame() {
     const threshold = Number($("confidence").value) / 100;
     const t0 = performance.now();
     try {
+      const frame = captureVideoFrame(video);
       const boxes = [];
       for (const model of selection) {
-        boxes.push(...await Detector.run(video, model, threshold));
+        const out = await Detector.run(frame, model, threshold);
+        if (Array.isArray(out)) boxes.push(...out);
       }
+      if (!cameraRunning || token !== cameraToken) return;
       boxes.sort((a, b) => b.score - a.score);
       latestCameraBoxes = boxes;
       latestCameraMs = performance.now() - t0;
       drawVideoFrameWithBoxes(video, boxes);
       $("status").textContent = `Live camera (${Math.round(latestCameraMs)} ms) — ${boxes.length} objects.`;
     } catch (err) {
-      $("status").textContent = "Live frame error: " + err.message;
+      console.error("Camera inference error:", err);
+      $("status").textContent = "Camera error: " + (err?.message || err);
     } finally {
       busy = false;
     }
   }
-  if (cameraRunning) {
-    cameraLoopId = requestAnimationFrame(runCameraFrame);
-  }
-}
-
-function bindCameraControls() {
-  $("camera-start")?.addEventListener("click", startCamera);
-  $("camera-stop")?.addEventListener("click", stopCamera);
-  $("camera-save")?.addEventListener("click", async () => {
-    if (!currentUser) {
-      $("status").textContent = "Sign in to save a camera snapshot.";
-      return;
-    }
-    const isBatch = controls.value === "*";
-    const modelId = isBatch ? "all-detectors" : controls.value;
-    const threshold = Number($("confidence").value) / 100;
-    sourceType = "camera";
-    const savedId = await saveDetection(modelId, threshold, latestCameraMs, latestCameraBoxes);
-    if (savedId) $("status").textContent = "Camera snapshot saved to history.";
-  });
-}
-
-picker.addEventListener("change", () => {
-  const file = picker.files[0];
-  if (file) {
-    sourceType = "upload";
-    loadPhoto(URL.createObjectURL(file), file.name, true);
-  }
-});
-controls.addEventListener("change", resetResults);
-$("confidence").addEventListener("input", () => {
-  $("threshold").textContent = $("confidence").value + "%"; resetResults();
-});
-$("detect").addEventListener("click", async () => {
-  if (busy || !photo) return;
-  busy = true; lock(); display([]);
-  const isBatch = controls.value === "*";
-  const selection = isBatch ? models : models.filter(m => m.id === controls.value);
-  const threshold = Number($("confidence").value) / 100;
-  const startedAt = performance.now();
-  try {
-    const boxes = [];
-    for (const model of selection) {
-      $("status").textContent = "Running " + model.title + "…";
-      boxes.push(...await Detector.run(photo, model, threshold));
-    }
-    boxes.sort((a, b) => b.score - a.score); display(boxes);
-    const inferenceMs = performance.now() - startedAt;
-    const savedId = await saveDetection(
-      isBatch ? "all-detectors" : selection[0].id,
-      threshold,
-      inferenceMs,
-      boxes
-    );
-    $("status").textContent = boxes.length
-      ? (savedId ? "Detection complete and saved." : "Detection complete (sign in to save history).")
-      : "No objects met this threshold.";
-  } catch (e) {
-    $("status").textContent = "Detection failed. Check the model file and runtime in Network. " + e.message;
-  } finally { busy = false; lock(); }
-});
-async function start() {
-  bindAuthAndFeedback();
-  bindCameraControls();
-  await initSupabase();
-  try {
-    if (!globalThis.ort) throw new Error("Browser runtime missing from /vendor/.");
-    ort.env.wasm.wasmPaths = "/vendor/"; ort.env.wasm.numThreads = 1;
-    const response = await fetch("/api/models");
-    if (!response.ok) throw new Error("The model list could not be loaded.");
-    models = await response.json();
-    if (!Array.isArray(models) || !models.length) throw new Error("The model list is empty.");
-    if (models.length > 1) controls.add(new Option("All listed detectors", "*"));
-    for (const m of models) controls.add(new Option(m.title, m.id));
-    $("status").textContent = "Choose a photo or try a sample.";
-    const res = await fetch("/samples.json");
-    if (res.ok) for (const sample of await res.json()) {
-      const button = document.createElement("button"); button.type = "button"; button.textContent = sample.title;
-      button.onclick = () => {
-        sourceType = isBatchSample(sample) ? "batch" : "upload";
-        picker.value = "";
-        loadPhoto(sample.file, sample.description);
-      };
-      $("samples").append(button);
-    }
-  } catch (e) {$("status").textContent = e.message;}
-  lock();
-}
-function isBatchSample(sample) {
-  return String(sample?.title || "").toLowerCase().includes("batch");
-}
-start();
+  if (cameraRunning && token === cameraToken) {
+    cameraLoop
