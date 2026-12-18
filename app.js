@@ -390,4 +390,111 @@ async function runCameraFrame(token) {
     }
   }
   if (cameraRunning && token === cameraToken) {
-    cameraLoop
+    cameraLoopId = requestAnimationFrame(() => runCameraFrame(token));
+  }
+}
+
+function bindCameraControls() {
+  $("camera-start")?.addEventListener("click", startCamera);
+  $("camera-stop")?.addEventListener("click", stopCamera);
+  $("camera-save")?.addEventListener("click", async () => {
+    if (!currentUser) {
+      $("status").textContent = "Sign in to save a camera snapshot.";
+      return;
+    }
+    const isBatch = controls.value === "*";
+    const modelId = isBatch ? "all-detectors" : controls.value;
+    const threshold = Number($("confidence").value) / 100;
+    sourceType = "camera";
+    const savedId = await saveDetection(modelId, threshold, latestCameraMs, latestCameraBoxes);
+    if (savedId) $("status").textContent = "Camera snapshot saved to history.";
+  });
+}
+
+picker.addEventListener("change", () => {
+  const file = picker.files[0];
+  if (file) {
+    sourceType = "upload";
+    loadPhoto(URL.createObjectURL(file), file.name, true);
+  }
+});
+controls.addEventListener("change", resetResults);
+$("confidence").addEventListener("input", () => {
+  $("threshold").textContent = $("confidence").value + "%";
+  resetResults();
+});
+$("detect").addEventListener("click", async () => {
+  if (busy || !photo) return;
+  busy = true;
+  lock();
+  display([]);
+  const isBatch = controls.value === "*";
+  const selection = isBatch ? models : models.filter(m => m.id === controls.value);
+  const threshold = Number($("confidence").value) / 100;
+  const startedAt = performance.now();
+  try {
+    const boxes = [];
+    for (const model of selection) {
+      $("status").textContent = "Running " + model.title + "…";
+      boxes.push(...await Detector.run(photo, model, threshold));
+    }
+    boxes.sort((a, b) => b.score - a.score);
+    display(boxes);
+    const inferenceMs = performance.now() - startedAt;
+    const savedId = await saveDetection(
+      isBatch ? "all-detectors" : selection[0].id,
+      threshold,
+      inferenceMs,
+      boxes
+    );
+    $("status").textContent = boxes.length
+      ? (savedId ? "Detection complete and saved." : "Detection complete (sign in to save history).")
+      : "No objects met this threshold.";
+  } catch (e) {
+    $("status").textContent = "Detection failed. Check the model file and runtime in Network. " + e.message;
+  } finally {
+    busy = false;
+    lock();
+  }
+});
+
+async function start() {
+  bindAuthAndFeedback();
+  bindCameraControls();
+  await initSupabase();
+  try {
+    if (!globalThis.ort) throw new Error("Browser runtime missing from /vendor/.");
+    ort.env.wasm.wasmPaths = "/vendor/";
+    ort.env.wasm.numThreads = 1;
+    const response = await fetch("/api/models");
+    if (!response.ok) throw new Error("The model list could not be loaded.");
+    models = await response.json();
+    if (!Array.isArray(models) || !models.length) throw new Error("The model list is empty.");
+    if (models.length > 1) controls.add(new Option("All listed detectors", "*"));
+    for (const m of models) controls.add(new Option(m.title, m.id));
+    $("status").textContent = "Choose a photo or try a sample.";
+    const res = await fetch("/samples.json");
+    if (res.ok) {
+      for (const sample of await res.json()) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = sample.title;
+        button.onclick = () => {
+          sourceType = isBatchSample(sample) ? "batch" : "upload";
+          picker.value = "";
+          loadPhoto(sample.file, sample.description);
+        };
+        $("samples").append(button);
+      }
+    }
+  } catch (e) {
+    $("status").textContent = e.message;
+  }
+  lock();
+}
+
+function isBatchSample(sample) {
+  return String(sample?.title || "").toLowerCase().includes("batch");
+}
+
+start();
