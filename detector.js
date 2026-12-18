@@ -1,9 +1,17 @@
 "use strict";
 
 const Detector = (() => {
+  function sourceDimensions(source) {
+    const w = source?.videoWidth || source?.naturalWidth || source?.width || 0;
+    const h = source?.videoHeight || source?.naturalHeight || source?.height || 0;
+    if (!w || !h) {
+      throw new Error("Image or camera frame has no dimensions yet.");
+    }
+    return { w, h };
+  }
+
   function prepare(photo, size) {
-    const w = photo.naturalWidth;
-    const h = photo.naturalHeight;
+    const { w, h } = sourceDimensions(photo);
     const scale = Math.min(size / w, size / h);
     const dw = Math.max(1, Math.round(w * scale));
     const dh = Math.max(1, Math.round(h * scale));
@@ -11,7 +19,7 @@ const Detector = (() => {
     const top = Math.floor((size - dh) / 2);
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = size;
-    const ctx = canvas.getContext("2d", {willReadFrequently: true});
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
     ctx.fillStyle = "rgb(114,114,114)";
     ctx.fillRect(0, 0, size, size);
     ctx.drawImage(photo, left, top, dw, dh);
@@ -23,8 +31,15 @@ const Detector = (() => {
       rgb[plane + i] = rgba[4 * i + 1] / 255;
       rgb[2 * plane + i] = rgba[4 * i + 2] / 255;
     }
-    return {tensor: new ort.Tensor("float32", rgb, [1, 3, size, size]), left, top,
-      sx: dw / w, sy: dh / h, w, h};
+    return {
+      tensor: new ort.Tensor("float32", rgb, [1, 3, size, size]),
+      left,
+      top,
+      sx: dw / w,
+      sy: dh / h,
+      w,
+      h
+    };
   }
 
   function overlap(a, b) {
@@ -46,17 +61,17 @@ const Detector = (() => {
     for (let i = 0; i < count; i++) {
       let cls = 0;
       for (let j = 1; j < model.labels.length; j++) {
-        if (data[(4+j)*count+i] > data[(4+cls)*count+i]) cls = j;
+        if (data[(4 + j) * count + i] > data[(4 + cls) * count + i]) cls = j;
       }
-      const score = data[(4+cls)*count+i];
+      const score = data[(4 + cls) * count + i];
       if (!(score >= confidence)) continue;
-      const cx = data[i], cy = data[count+i], w = data[2*count+i], h = data[3*count+i];
-      const left = limit((cx - w/2 - frame.left) / frame.sx, frame.w);
-      const right = limit((cx + w/2 - frame.left) / frame.sx, frame.w);
-      const top = limit((cy - h/2 - frame.top) / frame.sy, frame.h);
-      const bottom = limit((cy + h/2 - frame.top) / frame.sy, frame.h);
+      const cx = data[i], cy = data[count + i], w = data[2 * count + i], h = data[3 * count + i];
+      const left = limit((cx - w / 2 - frame.left) / frame.sx, frame.w);
+      const right = limit((cx + w / 2 - frame.left) / frame.sx, frame.w);
+      const top = limit((cy - h / 2 - frame.top) / frame.sy, frame.h);
+      const bottom = limit((cy + h / 2 - frame.top) / frame.sy, frame.h);
       if (right > left && bottom > top) {
-        candidates.push({left, top, right, bottom, cls, score, label: model.labels[cls], model: model.title});
+        candidates.push({ left, top, right, bottom, cls, score, label: model.labels[cls], model: model.title });
       }
     }
     candidates.sort((a, b) => b.score - a.score);
@@ -69,11 +84,11 @@ const Detector = (() => {
   }
 
   async function run(photo, model, confidence) {
-    const session = await ort.InferenceSession.create(model.file, {executionProviders:["wasm"]});
+    const session = await ort.InferenceSession.create(model.file, { executionProviders: ["wasm"] });
     let frame, result;
     try {
       frame = prepare(photo, model.size);
-      result = await session.run({[session.inputNames[0]]: frame.tensor});
+      result = await session.run({ [session.inputNames[0]]: frame.tensor });
       return decode(result[session.outputNames[0]], model, frame, confidence);
     } finally {
       frame?.tensor.dispose();
@@ -81,5 +96,5 @@ const Detector = (() => {
       await session.release();
     }
   }
-  return {run};
+  return { run };
 })();
