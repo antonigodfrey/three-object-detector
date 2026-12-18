@@ -5,6 +5,7 @@
   <meta name="theme-color" content="#10392f"><link rel="icon" href="data:,">
   <title>Photo detector</title><link rel="stylesheet" href="/style.css">
   <script defer src="/vendor/ort.wasm.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
   <script defer src="/detector.js"></script><script defer src="/app.js"></script>
 </head>
 <body>
@@ -12,6 +13,18 @@
   <main>
     <h1>Photo detector</h1>
     <p class="intro">Select a photo to locate objects and read their confidence scores.</p>
+
+    <section class="auth-bar" id="auth-panel" aria-label="Account sign in">
+      <span id="auth-status">Signed out</span>
+      <form id="auth-form" class="auth-form">
+        <input type="email" id="auth-email" placeholder="Email" autocomplete="email" required>
+        <input type="password" id="auth-password" placeholder="Password" autocomplete="current-password" required>
+        <button type="submit" id="auth-signin">Sign in</button>
+        <button type="button" id="auth-signup">Sign up</button>
+        <button type="button" id="auth-signout" hidden>Sign out</button>
+      </form>
+    </section>
+
     <div class="workbench">
       <section class="tools" aria-label="Image and detector controls">
         <label for="detector">Detector</label><select id="detector" disabled></select>
@@ -27,7 +40,26 @@
       </section>
       <section class="viewer" aria-label="Preview and detections">
         <div class="preview" id="preview"><p id="empty">Your photo will appear here.</p><canvas id="result" hidden aria-label="Photo with detection boxes"></canvas></div>
-        <div class="results"><div class="result-heading"><h2>Detections</h2><span id="count">0 objects</span></div><ul id="list"></ul></div>
+        <div class="results">
+          <div class="result-heading"><h2>Detections</h2><span id="count">0 objects</span></div>
+          <ul id="list"></ul>
+          <form id="feedback-form" class="feedback-form" hidden>
+            <label for="issue-type">Feedback issue</label>
+            <select id="issue-type">
+              <option value="missed_object">Missed object</option>
+              <option value="false_positive">False positive</option>
+              <option value="wrong_label">Wrong label</option>
+              <option value="other">Other</option>
+            </select>
+            <input type="text" id="feedback-notes" placeholder="Notes about this detection" required>
+            <button type="submit" id="feedback-submit">Save feedback</button>
+            <p class="small" id="feedback-status"></p>
+          </form>
+          <section class="history" aria-label="Saved detections">
+            <h3>Saved detections</h3>
+            <ul id="history-list"></ul>
+          </section>
+        </div>
       </section>
     </div>
     <footer>Photos are processed in this browser.<a href="/credits.html">Photo and software credits</a></footer>
