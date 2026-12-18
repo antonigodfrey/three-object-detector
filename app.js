@@ -3,6 +3,11 @@
 const $ = id => document.getElementById(id);
 const controls = $("detector"), picker = $("photo"), preview = $("result");
 let models = [], photo = null, busy = false, imageTicket = 0;
+let sourceType = "upload";
+let supabaseClient = null;
+let currentUser = null;
+let currentRole = "user";
+let lastDetectionId = null;
 
 function lock() {
   controls.disabled = busy || !models.length;
@@ -70,9 +75,165 @@ async function loadPhoto(url, description, isObjectURL = false) {
 function resetResults() {
   if (photo) {display([]); $("status").textContent = "Select Detect objects to apply this setting.";}
 }
+function buildCounts(boxes) {
+  const counts = {};
+  for (const box of boxes) {
+    const key = box.label || "unknown";
+    counts[key] = (counts[key] || 0) + 1;
+  }
+  return counts;
+}
+async function loadProfileRole(userId) {
+  if (!supabaseClient || !userId) return "user";
+  const { data } = await supabaseClient
+    .from("profiles")
+    .select("role")
+    .eq("id", userId)
+    .maybeSingle();
+  return data?.role || "user";
+}
+function setAuthState(user) {
+  currentUser = user;
+  const statusEl = $("auth-status");
+  const signOutBtn = $("auth-signout");
+  if (!user) {
+    currentRole = "user";
+    lastDetectionId = null;
+    if (statusEl) statusEl.textContent = "Signed out";
+    if (signOutBtn) signOutBtn.hidden = true;
+    if ($("feedback-form")) $("feedback-form").hidden = true;
+    if ($("history-list")) $("history-list").replaceChildren();
+    return;
+  }
+  if (signOutBtn) signOutBtn.hidden = false;
+  loadProfileRole(user.id).then(role => {
+    currentRole = role;
+    if (statusEl) statusEl.textContent = `Signed in: ${user.email} (${role})`;
+  });
+  loadHistory();
+}
+async function initSupabase() {
+  if (!globalThis.supabase) return;
+  try {
+    const res = await fetch("/api/config");
+    if (!res.ok) return;
+    const cfg = await res.json();
+    if (!cfg.url || !cfg.publishableKey) return;
+    supabaseClient = globalThis.supabase.createClient(cfg.url, cfg.publishableKey);
+    const { data } = await supabaseClient.auth.getSession();
+    setAuthState(data.session?.user ?? null);
+    supabaseClient.auth.onAuthStateChange((_event, session) => {
+      setAuthState(session?.user ?? null);
+    });
+  } catch (e) {
+    console.error("Supabase init failed:", e);
+  }
+}
+async function saveDetection(modelId, threshold, inferenceMs, boxes) {
+  if (!supabaseClient || !currentUser) return null;
+  const { data, error } = await supabaseClient
+    .from("detections")
+    .insert({
+      user_id: currentUser.id,
+      model_id: modelId,
+      source_type: sourceType,
+      threshold,
+      inference_ms: inferenceMs,
+      counts: buildCounts(boxes)
+    })
+    .select("id")
+    .single();
+  if (error) {
+    $("status").textContent = "Detection shown, but save failed: " + error.message;
+    return null;
+  }
+  lastDetectionId = data.id;
+  if ($("feedback-form")) {
+    $("feedback-form").hidden = false;
+    $("feedback-status").textContent = "";
+  }
+  await loadHistory();
+  return data.id;
+}
+async function loadHistory() {
+  const list = $("history-list");
+  if (!supabaseClient || !currentUser || !list) return;
+  const { data, error } = await supabaseClient
+    .from("detections")
+    .select("id, model_id, source_type, threshold, inference_ms, counts, created_at")
+    .order("created_at", { ascending: false })
+    .limit(20);
+  list.replaceChildren();
+  if (error) {
+    const li = document.createElement("li");
+    li.textContent = "History error: " + error.message;
+    list.append(li);
+    return;
+  }
+  for (const row of data || []) {
+    const li = document.createElement("li");
+    const summary = Object.entries(row.counts || {}).map(([k, v]) => `${k}: ${v}`).join(", ") || "0 objects";
+    li.textContent = `${row.model_id} · ${row.source_type} · ${Math.round(row.inference_ms)}ms · ${summary}`;
+    list.append(li);
+  }
+}
+function bindAuthAndFeedback() {
+  const authForm = $("auth-form");
+  if (authForm) {
+    authForm.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (!supabaseClient) return;
+      const email = $("auth-email").value.trim();
+      const password = $("auth-password").value;
+      const { error } = await supabaseClient.auth.signInWithPassword({ email, password });
+      $("auth-status").textContent = error ? "Sign-in failed: " + error.message : "Signing in…";
+    });
+  }
+  const signUpBtn = $("auth-signup");
+  if (signUpBtn) {
+    signUpBtn.addEventListener("click", async () => {
+      if (!supabaseClient) return;
+      const email = $("auth-email").value.trim();
+      const password = $("auth-password").value;
+      const { error } = await supabaseClient.auth.signUp({ email, password });
+      $("auth-status").textContent = error
+        ? "Sign-up failed: " + error.message
+        : "Check your email to confirm, or sign in if confirmation is off.";
+    });
+  }
+  const signOutBtn = $("auth-signout");
+  if (signOutBtn) {
+    signOutBtn.addEventListener("click", async () => {
+      if (!supabaseClient) return;
+      await supabaseClient.auth.signOut();
+    });
+  }
+  const feedbackForm = $("feedback-form");
+  if (feedbackForm) {
+    feedbackForm.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (!supabaseClient || !currentUser || !lastDetectionId) {
+        $("feedback-status").textContent = "Sign in and run a detection first.";
+        return;
+      }
+      const { error } = await supabaseClient.from("feedback").insert({
+        detection_id: lastDetectionId,
+        user_id: currentUser.id,
+        issue_type: $("issue-type").value,
+        notes: $("feedback-notes").value.trim()
+      });
+      $("feedback-status").textContent = error ? "Save failed: " + error.message : "Feedback saved.";
+      if (!error) $("feedback-notes").value = "";
+    });
+  }
+}
+
 picker.addEventListener("change", () => {
   const file = picker.files[0];
-  if (file) loadPhoto(URL.createObjectURL(file), file.name, true);
+  if (file) {
+    sourceType = "upload";
+    loadPhoto(URL.createObjectURL(file), file.name, true);
+  }
 });
 controls.addEventListener("change", resetResults);
 $("confidence").addEventListener("input", () => {
@@ -81,20 +242,34 @@ $("confidence").addEventListener("input", () => {
 $("detect").addEventListener("click", async () => {
   if (busy || !photo) return;
   busy = true; lock(); display([]);
-  const selection = controls.value === "*" ? models : models.filter(m => m.id === controls.value);
+  const isBatch = controls.value === "*";
+  const selection = isBatch ? models : models.filter(m => m.id === controls.value);
+  const threshold = Number($("confidence").value) / 100;
+  const startedAt = performance.now();
   try {
     const boxes = [];
     for (const model of selection) {
       $("status").textContent = "Running " + model.title + "…";
-      boxes.push(...await Detector.run(photo, model, Number($("confidence").value) / 100));
+      boxes.push(...await Detector.run(photo, model, threshold));
     }
     boxes.sort((a, b) => b.score - a.score); display(boxes);
-    $("status").textContent = boxes.length ? "Detection complete." : "No objects met this threshold.";
+    const inferenceMs = performance.now() - startedAt;
+    const savedId = await saveDetection(
+      isBatch ? "all-detectors" : selection[0].id,
+      threshold,
+      inferenceMs,
+      boxes
+    );
+    $("status").textContent = boxes.length
+      ? (savedId ? "Detection complete and saved." : "Detection complete (sign in to save history).")
+      : "No objects met this threshold.";
   } catch (e) {
     $("status").textContent = "Detection failed. Check the model file and runtime in Network. " + e.message;
   } finally { busy = false; lock(); }
 });
 async function start() {
+  bindAuthAndFeedback();
+  await initSupabase();
   try {
     if (!globalThis.ort) throw new Error("Browser runtime missing from /vendor/.");
     ort.env.wasm.wasmPaths = "/vendor/"; ort.env.wasm.numThreads = 1;
@@ -108,10 +283,17 @@ async function start() {
     const res = await fetch("/samples.json");
     if (res.ok) for (const sample of await res.json()) {
       const button = document.createElement("button"); button.type = "button"; button.textContent = sample.title;
-      button.onclick = () => {picker.value = "";loadPhoto(sample.file, sample.description);};
+      button.onclick = () => {
+        sourceType = isBatchSample(sample) ? "batch" : "upload";
+        picker.value = "";
+        loadPhoto(sample.file, sample.description);
+      };
       $("samples").append(button);
     }
   } catch (e) {$("status").textContent = e.message;}
   lock();
+}
+function isBatchSample(sample) {
+  return String(sample?.title || "").toLowerCase().includes("batch");
 }
 start();
