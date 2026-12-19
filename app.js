@@ -31,6 +31,13 @@ function isAdminRole() {
   return String(currentRole || "").toLowerCase() === "admin";
 }
 
+function setAuthStatusText(text) {
+  const gateStatus = $("auth-status");
+  const sessionStatus = $("session-status");
+  if (gateStatus) gateStatus.textContent = text;
+  if (sessionStatus) sessionStatus.textContent = text;
+}
+
 function setCameraLock() {
   const hasModels = models.length > 0;
   if ($("camera-start")) $("camera-start").disabled = !hasModels || cameraRunning;
@@ -98,6 +105,11 @@ function validateImageFile(file) {
 }
 function promptSignIn(message) {
   $("status").textContent = message;
+  const gate = $("auth-gate");
+  const appShell = $("app-shell");
+  if (gate && appShell && appShell.hidden) {
+    gate.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
   const emailInput = $("auth-email");
   if (emailInput) {
     emailInput.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -198,7 +210,7 @@ function ensureUserManagementUI(anchor) {
 }
 function ensureManagementUI() {
   const historyList = $("history-list");
-  const anchor = historyList?.parentElement || document.querySelector("main") || document.body;
+  const anchor = historyList?.parentElement || $("app-shell") || document.querySelector("main") || document.body;
 
   if (anchor && !$("dashboard-panel")) {
     const dash = document.createElement("section");
@@ -458,7 +470,7 @@ async function loadUsersList() {
       }
       if (profile.id === currentUser.id) {
         currentRole = nextRole;
-        $("auth-status").textContent = `Signed in: ${currentUser.email} (${currentRole})`;
+        setAuthStatusText(`Signed in: ${currentUser.email} (${currentRole})`);
       }
       if (status) status.textContent = `Updated ${profile.email || profile.id} to ${nextRole}.`;
       await loadUsersList();
@@ -491,15 +503,20 @@ async function testRlsDenial() {
 }
 function setAuthState(user) {
   currentUser = user;
-  const statusEl = $("auth-status");
   const signOutBtn = $("auth-signout");
   const panel = $("review-panel");
   const mgmt = $("user-mgmt-panel");
+  const gate = $("auth-gate");
+  const appShell = $("app-shell");
+
   if (!user) {
+    if (cameraRunning) stopCamera();
     currentRole = "user";
     lastDetectionId = null;
     historyRows = [];
-    if (statusEl) statusEl.textContent = "Signed out";
+    if (gate) gate.hidden = false;
+    if (appShell) appShell.hidden = true;
+    setAuthStatusText("Signed out");
     if (signOutBtn) signOutBtn.hidden = true;
     if ($("feedback-form")) $("feedback-form").hidden = true;
     if ($("history-list")) $("history-list").replaceChildren();
@@ -508,10 +525,14 @@ function setAuthState(user) {
     renderDashboard();
     return;
   }
+
+  if (gate) gate.hidden = true;
+  if (appShell) appShell.hidden = false;
   if (signOutBtn) signOutBtn.hidden = false;
+
   loadProfileRole(user.id).then(role => {
     currentRole = role;
-    if (statusEl) statusEl.textContent = `Signed in: ${user.email} (${role})`;
+    setAuthStatusText(`Signed in: ${user.email} (${role})`);
     if (panel) panel.hidden = !isModeratorRole();
     if (mgmt) mgmt.hidden = false;
     if (isModeratorRole()) loadFeedbackQueue();
@@ -629,7 +650,7 @@ function bindAuthAndFeedback() {
       const email = $("auth-email").value.trim();
       const password = $("auth-password").value;
       const { error } = await supabaseClient.auth.signInWithPassword({ email, password });
-      $("auth-status").textContent = error ? "Sign-in failed: " + error.message : "Signing in…";
+      setAuthStatusText(error ? "Sign-in failed: " + error.message : "Signing in…");
     });
   }
   const signUpBtn = $("auth-signup");
@@ -639,9 +660,11 @@ function bindAuthAndFeedback() {
       const email = $("auth-email").value.trim();
       const password = $("auth-password").value;
       const { error } = await supabaseClient.auth.signUp({ email, password });
-      $("auth-status").textContent = error
-        ? "Sign-up failed: " + error.message
-        : "Check your email to confirm, or sign in if confirmation is off.";
+      setAuthStatusText(
+        error
+          ? "Sign-up failed: " + error.message
+          : "Check your email to confirm, or sign in if confirmation is off."
+      );
     });
   }
   const signOutBtn = $("auth-signout");
