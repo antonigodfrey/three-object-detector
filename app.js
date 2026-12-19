@@ -25,6 +25,10 @@ function isModeratorRole() {
   return MODERATOR_ROLES.has(String(currentRole || "").toLowerCase());
 }
 
+function isAdminRole() {
+  return String(currentRole || "").toLowerCase() === "admin";
+}
+
 function setCameraLock() {
   const hasModels = models.length > 0;
   if ($("camera-start")) $("camera-start").disabled = !hasModels || cameraRunning;
@@ -109,8 +113,78 @@ function buildCounts(boxes) {
   }
   return counts;
 }
+function ensureUserManagementUI(anchor) {
+  if (!anchor || $("user-mgmt-panel")) return;
+
+  const mgmt = document.createElement("section");
+  mgmt.id = "user-mgmt-panel";
+  mgmt.hidden = true;
+  mgmt.style.marginTop = "16px";
+
+  const heading = document.createElement("h3");
+  heading.textContent = "User Management (Admin)";
+
+  const denialNote = document.createElement("p");
+  denialNote.id = "user-mgmt-denied";
+  denialNote.textContent = "Access denied: Administrator role required to manage accounts.";
+  denialNote.hidden = true;
+
+  const status = document.createElement("p");
+  status.id = "user-mgmt-status";
+
+  const actions = document.createElement("div");
+  actions.style.display = "flex";
+  actions.style.flexWrap = "wrap";
+  actions.style.gap = "8px";
+
+  const refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.id = "user-mgmt-refresh";
+  refreshBtn.textContent = "Refresh users";
+
+  const denialTestBtn = document.createElement("button");
+  denialTestBtn.type = "button";
+  denialTestBtn.id = "user-mgmt-test-denial";
+  denialTestBtn.textContent = "Test RLS denial";
+
+  actions.append(refreshBtn, denialTestBtn);
+
+  const table = document.createElement("table");
+  table.id = "user-mgmt-table";
+  table.style.width = "100%";
+  table.style.borderCollapse = "collapse";
+  table.style.marginTop = "8px";
+  table.innerHTML = `
+    <thead>
+      <tr>
+        <th style="text-align:left;border-bottom:1px solid #ccc;padding:6px;">Email</th>
+        <th style="text-align:left;border-bottom:1px solid #ccc;padding:6px;">User ID</th>
+        <th style="text-align:left;border-bottom:1px solid #ccc;padding:6px;">Role</th>
+        <th style="text-align:left;border-bottom:1px solid #ccc;padding:6px;">Action</th>
+      </tr>
+    </thead>
+    <tbody id="user-mgmt-tbody"></tbody>
+  `;
+
+  mgmt.append(heading, denialNote, status, actions, table);
+  anchor.append(mgmt);
+}
 function ensureManagementUI() {
   const historyList = $("history-list");
+  const anchor = historyList?.parentElement || document.querySelector("main") || document.body;
+
+  if (anchor && !$("dashboard-panel")) {
+    const dash = document.createElement("section");
+    dash.id = "dashboard-panel";
+    dash.style.margin = "16px 0";
+    dash.innerHTML = `
+      <h3>Dashboard Overview</h3>
+      <p id="dash-models">Models: loading…</p>
+      <p id="dash-stats">Sign in to view saved detection totals.</p>
+    `;
+    anchor.prepend(dash);
+  }
+
   if (historyList && !$("history-tools")) {
     const bar = document.createElement("div");
     bar.id = "history-tools";
@@ -148,7 +222,8 @@ function ensureManagementUI() {
     historyList.parentElement?.insertBefore(bar, historyList);
   }
 
-  const anchor = historyList?.parentElement || document.querySelector("main") || document.body;
+  ensureUserManagementUI(anchor);
+
   if (anchor && !$("review-panel")) {
     const panel = document.createElement("section");
     panel.id = "review-panel";
@@ -172,6 +247,31 @@ function ensureManagementUI() {
     panel.append(heading, status, refreshBtn, list);
     anchor.append(panel);
   }
+}
+function renderDashboard() {
+  const modelsEl = $("dash-models");
+  const statsEl = $("dash-stats");
+  if (modelsEl) {
+    const names = models.length ? models.map(m => m.title || m.id).join(", ") : "None loaded";
+    modelsEl.textContent = `Models (${models.length}): ${names}`;
+  }
+  if (!statsEl) return;
+  if (!currentUser) {
+    statsEl.textContent = "Sign in to view saved detection totals.";
+    return;
+  }
+  const totalRuns = historyRows.length;
+  let totalObjects = 0;
+  let cameraRuns = 0;
+  let uploadRuns = 0;
+  for (const r of historyRows) {
+    if (r.source_type === "camera") cameraRuns++;
+    else uploadRuns++;
+    for (const v of Object.values(r.counts || {})) totalObjects += Number(v) || 0;
+  }
+  const latest = historyRows[0]?.created_at ? new Date(historyRows[0].created_at).toLocaleString() : "None";
+  statsEl.textContent =
+    `Saved detections: ${totalRuns} · Total objects: ${totalObjects} · Camera: ${cameraRuns} · Upload/Batch: ${uploadRuns} · Latest: ${latest}`;
 }
 function syncModelFilterOptions() {
   const modelSelect = $("history-model-filter");
@@ -216,6 +316,7 @@ function renderHistory() {
   const list = $("history-list");
   if (!list) return;
   syncModelFilterOptions();
+  renderDashboard();
   const rows = getFilteredHistoryRows();
   list.replaceChildren();
   if (!rows.length) {
@@ -259,11 +360,114 @@ async function loadProfileRole(userId) {
     .maybeSingle();
   return data?.role || "user";
 }
+async function loadUsersList() {
+  const tbody = $("user-mgmt-tbody");
+  const status = $("user-mgmt-status");
+  const denied = $("user-mgmt-denied");
+  const table = $("user-mgmt-table");
+  if (!supabaseClient || !currentUser || !tbody) return;
+
+  if (!isAdminRole()) {
+    if (denied) denied.hidden = false;
+    if (table) table.hidden = true;
+    if (status) status.textContent = `Signed in as ${currentRole}. Administrative actions are restricted.`;
+    tbody.replaceChildren();
+    return;
+  }
+
+  if (denied) denied.hidden = true;
+  if (table) table.hidden = false;
+  if (status) status.textContent = "Loading accounts…";
+
+  const { data, error } = await supabaseClient
+    .from("profiles")
+    .select("id, email, role, created_at")
+    .order("created_at", { ascending: false })
+    .limit(100);
+
+  tbody.replaceChildren();
+  if (error) {
+    if (status) status.textContent = "Access denied or error: " + error.message;
+    return;
+  }
+
+  const rows = data || [];
+  if (status) status.textContent = `${rows.length} account(s) loaded.`;
+
+  for (const profile of rows) {
+    const tr = document.createElement("tr");
+
+    const emailTd = document.createElement("td");
+    emailTd.style.padding = "6px";
+    emailTd.textContent = profile.email || "(no email)";
+
+    const idTd = document.createElement("td");
+    idTd.style.padding = "6px";
+    idTd.style.fontFamily = "monospace";
+    idTd.textContent = profile.id;
+
+    const roleTd = document.createElement("td");
+    roleTd.style.padding = "6px";
+    const roleSelect = document.createElement("select");
+    roleSelect.append(new Option("user", "user"), new Option("admin", "admin"));
+    roleSelect.value = profile.role === "admin" ? "admin" : "user";
+    roleTd.append(roleSelect);
+
+    const actionTd = document.createElement("td");
+    actionTd.style.padding = "6px";
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.textContent = "Save role";
+    saveBtn.addEventListener("click", async () => {
+      const nextRole = roleSelect.value;
+      const { error: updErr } = await supabaseClient
+        .from("profiles")
+        .update({ role: nextRole })
+        .eq("id", profile.id);
+
+      if (updErr) {
+        if (status) status.textContent = "Role update denied: " + updErr.message;
+        return;
+      }
+      if (profile.id === currentUser.id) {
+        currentRole = nextRole;
+        $("auth-status").textContent = `Signed in: ${currentUser.email} (${currentRole})`;
+      }
+      if (status) status.textContent = `Updated ${profile.email || profile.id} to ${nextRole}.`;
+      await loadUsersList();
+    });
+    actionTd.append(saveBtn);
+
+    tr.append(emailTd, idTd, roleTd, actionTd);
+    tbody.append(tr);
+  }
+}
+async function testRlsDenial() {
+  const status = $("user-mgmt-status");
+  if (!supabaseClient || !currentUser) return;
+  const { data, error } = await supabaseClient
+    .from("profiles")
+    .update({ role: "admin" })
+    .neq("id", currentUser.id)
+    .select("id, role");
+
+  if (error) {
+    if (status) status.textContent = `RLS denial check: BLOCKED (${error.message})`;
+    return;
+  }
+  const updatedCount = Array.isArray(data) ? data.length : 0;
+  if (status) {
+    status.textContent = isAdminRole()
+      ? `RLS check (admin): allowed (${updatedCount} other profile(s) matched).`
+      : `RLS denial check (user): 0 other profiles modified (${updatedCount} rows).`;
+  }
+}
 function setAuthState(user) {
   currentUser = user;
   const statusEl = $("auth-status");
   const signOutBtn = $("auth-signout");
   const panel = $("review-panel");
+  const mgmt = $("user-mgmt-panel");
   if (!user) {
     currentRole = "user";
     lastDetectionId = null;
@@ -273,6 +477,8 @@ function setAuthState(user) {
     if ($("feedback-form")) $("feedback-form").hidden = true;
     if ($("history-list")) $("history-list").replaceChildren();
     if (panel) panel.hidden = true;
+    if (mgmt) mgmt.hidden = true;
+    renderDashboard();
     return;
   }
   if (signOutBtn) signOutBtn.hidden = false;
@@ -280,7 +486,9 @@ function setAuthState(user) {
     currentRole = role;
     if (statusEl) statusEl.textContent = `Signed in: ${user.email} (${role})`;
     if (panel) panel.hidden = !isModeratorRole();
+    if (mgmt) mgmt.hidden = false;
     if (isModeratorRole()) loadFeedbackQueue();
+    loadUsersList();
   });
   loadHistory();
 }
@@ -384,6 +592,7 @@ async function loadFeedbackQueue() {
 }
 function bindAuthAndFeedback() {
   ensureManagementUI();
+  renderDashboard();
 
   const authForm = $("auth-form");
   if (authForm) {
@@ -460,6 +669,8 @@ function bindAuthAndFeedback() {
     ];
     downloadFile("detections.csv", lines.join("\n"), "text/csv;charset=utf-8");
   });
+  $("user-mgmt-refresh")?.addEventListener("click", loadUsersList);
+  $("user-mgmt-test-denial")?.addEventListener("click", testRlsDenial);
   $("review-refresh")?.addEventListener("click", loadFeedbackQueue);
 }
 
@@ -704,6 +915,7 @@ async function start() {
     if (models.length > 1) controls.add(new Option("All listed detectors", "*"));
     for (const m of models) controls.add(new Option(m.title, m.id));
     syncModelFilterOptions();
+    renderDashboard();
     $("status").textContent = "Choose a photo or try a sample.";
     const res = await fetch("/samples.json");
     if (res.ok) {
