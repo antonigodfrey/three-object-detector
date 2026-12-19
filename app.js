@@ -11,6 +11,7 @@ let lastDetectionId = null;
 
 let cameraStream = null;
 let cameraRunning = false;
+let cameraTimerId = null;
 let cameraLoopId = null;
 let cameraToken = 0;
 let latestCameraBoxes = [];
@@ -246,16 +247,22 @@ function bindAuthAndFeedback() {
   }
 }
 
-function captureVideoFrame(video) {
-  const w = video.videoWidth || 640;
-  const h = video.videoHeight || 480;
-  if (frameCanvas.width !== w || frameCanvas.height !== h) {
-    frameCanvas.width = w;
-    frameCanvas.height = h;
-  }
-  const ctx = frameCanvas.getContext("2d");
-  ctx.drawImage(video, 0, 0, w, h);
-  return frameCanvas;
+function captureCameraImage(video) {
+  return new Promise((resolve, reject) => {
+    const w = video.videoWidth || 640;
+    const h = video.videoHeight || 480;
+    if (frameCanvas.width !== w || frameCanvas.height !== h) {
+      frameCanvas.width = w;
+      frameCanvas.height = h;
+    }
+    const ctx = frameCanvas.getContext("2d");
+    ctx.drawImage(video, 0, 0, w, h);
+
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Could not decode camera frame."));
+    img.src = frameCanvas.toDataURL("image/jpeg", 0.85);
+  });
 }
 
 function drawVideoFrameWithBoxes(video, boxes) {
@@ -343,6 +350,10 @@ function stopCamera() {
   cameraToken++;
   cameraRunning = false;
   busy = false;
+  if (cameraTimerId) {
+    clearTimeout(cameraTimerId);
+    cameraTimerId = null;
+  }
   if (cameraLoopId) {
     cancelAnimationFrame(cameraLoopId);
     cameraLoopId = null;
@@ -370,7 +381,7 @@ async function runCameraFrame(token) {
     const threshold = Number($("confidence").value) / 100;
     const t0 = performance.now();
     try {
-      const frame = captureVideoFrame(video);
+      const frame = await captureCameraImage(video);
       const boxes = [];
       for (const model of selection) {
         const out = await Detector.run(frame, model, threshold);
@@ -390,7 +401,11 @@ async function runCameraFrame(token) {
     }
   }
   if (cameraRunning && token === cameraToken) {
-    cameraLoopId = requestAnimationFrame(() => runCameraFrame(token));
+    cameraTimerId = setTimeout(() => {
+      if (cameraRunning && token === cameraToken) {
+        cameraLoopId = requestAnimationFrame(() => runCameraFrame(token));
+      }
+    }, 350);
   }
 }
 
