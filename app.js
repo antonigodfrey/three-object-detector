@@ -8,6 +8,7 @@ let supabaseClient = null;
 let currentUser = null;
 let currentRole = "user";
 let lastDetectionId = null;
+let historyRows = [];
 
 let cameraStream = null;
 let cameraRunning = false;
@@ -17,6 +18,12 @@ let cameraToken = 0;
 let latestCameraBoxes = [];
 let latestCameraMs = 0;
 const frameCanvas = document.createElement("canvas");
+
+const MODERATOR_ROLES = new Set(["admin", "moderator", "reviewer"]);
+
+function isModeratorRole() {
+  return MODERATOR_ROLES.has(String(currentRole || "").toLowerCase());
+}
 
 function setCameraLock() {
   const hasModels = models.length > 0;
@@ -102,6 +109,147 @@ function buildCounts(boxes) {
   }
   return counts;
 }
+function ensureManagementUI() {
+  const historyList = $("history-list");
+  if (historyList && !$("history-tools")) {
+    const bar = document.createElement("div");
+    bar.id = "history-tools";
+    bar.style.display = "flex";
+    bar.style.flexWrap = "wrap";
+    bar.style.gap = "8px";
+    bar.style.margin = "8px 0";
+
+    const sourceSelect = document.createElement("select");
+    sourceSelect.id = "history-source-filter";
+    for (const [val, label] of [
+      ["", "All sources"],
+      ["upload", "Upload"],
+      ["camera", "Camera"],
+      ["batch", "Batch"]
+    ]) {
+      sourceSelect.add(new Option(label, val));
+    }
+
+    const modelSelect = document.createElement("select");
+    modelSelect.id = "history-model-filter";
+    modelSelect.add(new Option("All detectors", ""));
+
+    const jsonBtn = document.createElement("button");
+    jsonBtn.type = "button";
+    jsonBtn.id = "export-history-json";
+    jsonBtn.textContent = "Export JSON";
+
+    const csvBtn = document.createElement("button");
+    csvBtn.type = "button";
+    csvBtn.id = "export-history-csv";
+    csvBtn.textContent = "Export CSV";
+
+    bar.append(sourceSelect, modelSelect, jsonBtn, csvBtn);
+    historyList.parentElement?.insertBefore(bar, historyList);
+  }
+
+  const anchor = historyList?.parentElement || document.querySelector("main") || document.body;
+  if (anchor && !$("review-panel")) {
+    const panel = document.createElement("section");
+    panel.id = "review-panel";
+    panel.hidden = true;
+    panel.style.marginTop = "16px";
+
+    const heading = document.createElement("h3");
+    heading.textContent = "Feedback Review Queue";
+
+    const status = document.createElement("p");
+    status.id = "review-status";
+
+    const refreshBtn = document.createElement("button");
+    refreshBtn.type = "button";
+    refreshBtn.id = "review-refresh";
+    refreshBtn.textContent = "Refresh queue";
+
+    const list = document.createElement("ul");
+    list.id = "review-list";
+
+    panel.append(heading, status, refreshBtn, list);
+    anchor.append(panel);
+  }
+}
+function syncModelFilterOptions() {
+  const modelSelect = $("history-model-filter");
+  if (!modelSelect) return;
+  const previous = modelSelect.value;
+  modelSelect.replaceChildren(new Option("All detectors", ""));
+  const ids = new Set(models.map(m => m.id));
+  for (const row of historyRows) {
+    if (row.model_id) ids.add(row.model_id);
+  }
+  for (const id of ids) {
+    const title = models.find(m => m.id === id)?.title || id;
+    modelSelect.add(new Option(title, id));
+  }
+  if ([...modelSelect.options].some(o => o.value === previous)) {
+    modelSelect.value = previous;
+  }
+}
+function downloadFile(filename, content, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function csvEscape(value) {
+  const str = String(value ?? "");
+  return `"${str.replaceAll('"', '""')}"`;
+}
+function getFilteredHistoryRows() {
+  const sourceFilter = $("history-source-filter")?.value || "";
+  const modelFilter = $("history-model-filter")?.value || "";
+  return historyRows.filter(row => {
+    if (sourceFilter && row.source_type !== sourceFilter) return false;
+    if (modelFilter && row.model_id !== modelFilter) return false;
+    return true;
+  });
+}
+function renderHistory() {
+  const list = $("history-list");
+  if (!list) return;
+  syncModelFilterOptions();
+  const rows = getFilteredHistoryRows();
+  list.replaceChildren();
+  if (!rows.length) {
+    const li = document.createElement("li");
+    li.textContent = "No matching detections.";
+    list.append(li);
+    return;
+  }
+  for (const row of rows) {
+    const li = document.createElement("li");
+    const summary = Object.entries(row.counts || {}).map(([k, v]) => `${k}: ${v}`).join(", ") || "0 objects";
+    const text = document.createElement("span");
+    text.textContent = `${row.model_id} · ${row.source_type} · ${Math.round(row.inference_ms)}ms · ${summary} `;
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.textContent = "Delete";
+    delBtn.style.marginLeft = "8px";
+    delBtn.addEventListener("click", () => deleteDetection(row.id));
+
+    li.append(text, delBtn);
+    list.append(li);
+  }
+}
+async function deleteDetection(id) {
+  if (!supabaseClient || !currentUser || !id) return;
+  const { error } = await supabaseClient.from("detections").delete().eq("id", id);
+  if (error) {
+    $("status").textContent = "Delete failed: " + error.message;
+    return;
+  }
+  if (lastDetectionId === id) lastDetectionId = null;
+  await loadHistory();
+}
 async function loadProfileRole(userId) {
   if (!supabaseClient || !userId) return "user";
   const { data } = await supabaseClient
@@ -115,19 +263,24 @@ function setAuthState(user) {
   currentUser = user;
   const statusEl = $("auth-status");
   const signOutBtn = $("auth-signout");
+  const panel = $("review-panel");
   if (!user) {
     currentRole = "user";
     lastDetectionId = null;
+    historyRows = [];
     if (statusEl) statusEl.textContent = "Signed out";
     if (signOutBtn) signOutBtn.hidden = true;
     if ($("feedback-form")) $("feedback-form").hidden = true;
     if ($("history-list")) $("history-list").replaceChildren();
+    if (panel) panel.hidden = true;
     return;
   }
   if (signOutBtn) signOutBtn.hidden = false;
   loadProfileRole(user.id).then(role => {
     currentRole = role;
     if (statusEl) statusEl.textContent = `Signed in: ${user.email} (${role})`;
+    if (panel) panel.hidden = !isModeratorRole();
+    if (isModeratorRole()) loadFeedbackQueue();
   });
   loadHistory();
 }
@@ -181,22 +334,57 @@ async function loadHistory() {
     .from("detections")
     .select("id, model_id, source_type, threshold, inference_ms, counts, created_at")
     .order("created_at", { ascending: false })
-    .limit(20);
-  list.replaceChildren();
+    .limit(100);
   if (error) {
+    list.replaceChildren();
     const li = document.createElement("li");
     li.textContent = "History error: " + error.message;
     list.append(li);
     return;
   }
-  for (const row of data || []) {
+  historyRows = data || [];
+  renderHistory();
+}
+async function loadFeedbackQueue() {
+  const list = $("review-list");
+  const status = $("review-status");
+  if (!supabaseClient || !currentUser || !isModeratorRole() || !list) return;
+  if (status) status.textContent = "Loading feedback queue…";
+  const { data, error } = await supabaseClient
+    .from("feedback")
+    .select("id, detection_id, user_id, issue_type, notes, created_at")
+    .order("created_at", { ascending: false })
+    .limit(50);
+  list.replaceChildren();
+  if (error) {
+    if (status) status.textContent = "Queue error: " + error.message;
+    return;
+  }
+  if (status) status.textContent = `${(data || []).length} feedback item(s).`;
+  for (const item of data || []) {
     const li = document.createElement("li");
-    const summary = Object.entries(row.counts || {}).map(([k, v]) => `${k}: ${v}`).join(", ") || "0 objects";
-    li.textContent = `${row.model_id} · ${row.source_type} · ${Math.round(row.inference_ms)}ms · ${summary}`;
+    li.textContent = `[${item.issue_type}] detection ${item.detection_id} — ${item.notes || "(no notes)"} `;
+
+    const resolveBtn = document.createElement("button");
+    resolveBtn.type = "button";
+    resolveBtn.textContent = "Mark reviewed";
+    resolveBtn.style.marginLeft = "8px";
+    resolveBtn.addEventListener("click", async () => {
+      const { error: delErr } = await supabaseClient.from("feedback").delete().eq("id", item.id);
+      if (delErr) {
+        if (status) status.textContent = "Could not update feedback: " + delErr.message;
+        return;
+      }
+      await loadFeedbackQueue();
+    });
+
+    li.append(resolveBtn);
     list.append(li);
   }
 }
 function bindAuthAndFeedback() {
+  ensureManagementUI();
+
   const authForm = $("auth-form");
   if (authForm) {
     authForm.addEventListener("submit", async event => {
@@ -242,9 +430,37 @@ function bindAuthAndFeedback() {
         notes: $("feedback-notes").value.trim()
       });
       $("feedback-status").textContent = error ? "Save failed: " + error.message : "Feedback saved.";
-      if (!error) $("feedback-notes").value = "";
+      if (!error) {
+        $("feedback-notes").value = "";
+        if (isModeratorRole()) await loadFeedbackQueue();
+      }
     });
   }
+
+  $("history-source-filter")?.addEventListener("change", renderHistory);
+  $("history-model-filter")?.addEventListener("change", renderHistory);
+  $("export-history-json")?.addEventListener("click", () => {
+    const rows = getFilteredHistoryRows();
+    downloadFile("detections.json", JSON.stringify(rows, null, 2), "application/json");
+  });
+  $("export-history-csv")?.addEventListener("click", () => {
+    const rows = getFilteredHistoryRows();
+    const header = ["id", "model_id", "source_type", "threshold", "inference_ms", "counts", "created_at"];
+    const lines = [
+      header.join(","),
+      ...rows.map(r => [
+        csvEscape(r.id),
+        csvEscape(r.model_id),
+        csvEscape(r.source_type),
+        csvEscape(r.threshold),
+        csvEscape(Math.round(r.inference_ms || 0)),
+        csvEscape(JSON.stringify(r.counts || {})),
+        csvEscape(r.created_at)
+      ].join(","))
+    ];
+    downloadFile("detections.csv", lines.join("\n"), "text/csv;charset=utf-8");
+  });
+  $("review-refresh")?.addEventListener("click", loadFeedbackQueue);
 }
 
 function captureCameraImage(video) {
@@ -487,6 +703,7 @@ async function start() {
     if (!Array.isArray(models) || !models.length) throw new Error("The model list is empty.");
     if (models.length > 1) controls.add(new Option("All listed detectors", "*"));
     for (const m of models) controls.add(new Option(m.title, m.id));
+    syncModelFilterOptions();
     $("status").textContent = "Choose a photo or try a sample.";
     const res = await fetch("/samples.json");
     if (res.ok) {
