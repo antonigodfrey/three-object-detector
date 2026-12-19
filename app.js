@@ -20,6 +20,8 @@ let latestCameraMs = 0;
 const frameCanvas = document.createElement("canvas");
 
 const MODERATOR_ROLES = new Set(["admin", "moderator", "reviewer"]);
+const ALLOWED_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const ALLOWED_EXTENSIONS = /\.(jpe?g|png|webp)$/i;
 
 function isModeratorRole() {
   return MODERATOR_ROLES.has(String(currentRole || "").toLowerCase());
@@ -84,6 +86,24 @@ function display(boxes) {
     $("list").append(li);
   }
 }
+function validateImageFile(file) {
+  if (!file) return "No file selected. Choose a JPG, PNG, or WebP image.";
+  if (file.size === 0) return "The selected file is empty. Choose a valid JPG, PNG, or WebP image.";
+  const validMime = ALLOWED_MIME_TYPES.has(file.type);
+  const validExt = ALLOWED_EXTENSIONS.test(file.name || "");
+  if (!validMime && !validExt) {
+    return "Unsupported file type. Choose a JPG, PNG, or WebP image.";
+  }
+  return null;
+}
+function promptSignIn(message) {
+  $("status").textContent = message;
+  const emailInput = $("auth-email");
+  if (emailInput) {
+    emailInput.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    emailInput.focus();
+  }
+}
 async function loadPhoto(url, description, isObjectURL = false) {
   if (cameraRunning) stopCamera();
   sourceType = "upload";
@@ -96,7 +116,9 @@ async function loadPhoto(url, description, isObjectURL = false) {
     $("file-name").textContent = description; display([]);
     $("status").textContent = "Photo ready. Select Detect objects.";
   } catch {
-    if (ticket === imageTicket) $("status").textContent = "This image could not be opened. Choose a JPG, PNG or WebP.";
+    if (ticket === imageTicket) {
+      $("status").textContent = "This image could not be opened. Choose a JPG, PNG or WebP.";
+    }
   } finally {
     if (isObjectURL) URL.revokeObjectURL(url);
     lock();
@@ -112,6 +134,11 @@ function buildCounts(boxes) {
     counts[key] = (counts[key] || 0) + 1;
   }
   return counts;
+}
+function formatCountsSummary(boxes) {
+  const entries = Object.entries(buildCounts(boxes));
+  if (!entries.length) return "0 objects";
+  return entries.map(([label, count]) => `${label}: ${count}`).join(", ");
 }
 function ensureUserManagementUI(anchor) {
   if (!anchor || $("user-mgmt-panel")) return;
@@ -629,7 +656,7 @@ function bindAuthAndFeedback() {
     feedbackForm.addEventListener("submit", async event => {
       event.preventDefault();
       if (!supabaseClient || !currentUser || !lastDetectionId) {
-        $("feedback-status").textContent = "Sign in and run a detection first.";
+        promptSignIn("Sign in and run a detection first to submit feedback.");
         return;
       }
       const { error } = await supabaseClient.from("feedback").insert({
@@ -819,10 +846,13 @@ async function runCameraFrame(token) {
       latestCameraBoxes = boxes;
       latestCameraMs = performance.now() - t0;
       drawVideoFrameWithBoxes(video, boxes);
-      $("status").textContent = `Live camera (${Math.round(latestCameraMs)} ms) — ${boxes.length} objects.`;
+      const ms = Math.round(latestCameraMs);
+      $("status").textContent = boxes.length
+        ? `Live camera (${ms} ms) — ${formatCountsSummary(boxes)}.`
+        : `Live camera (${ms} ms) — No objects met this threshold.`;
     } catch (err) {
       console.error("Camera inference error:", err);
-      $("status").textContent = "Camera error: " + (err?.message || err);
+      $("status").textContent = "Camera error: " + (err?.message || err) + " — Retry or upload an image.";
     } finally {
       busy = false;
     }
@@ -841,7 +871,7 @@ function bindCameraControls() {
   $("camera-stop")?.addEventListener("click", stopCamera);
   $("camera-save")?.addEventListener("click", async () => {
     if (!currentUser) {
-      $("status").textContent = "Sign in to save a camera snapshot.";
+      promptSignIn("Sign in to save a camera snapshot.");
       return;
     }
     const isBatch = controls.value === "*";
@@ -855,10 +885,15 @@ function bindCameraControls() {
 
 picker.addEventListener("change", () => {
   const file = picker.files[0];
-  if (file) {
-    sourceType = "upload";
-    loadPhoto(URL.createObjectURL(file), file.name, true);
+  if (!file) return;
+  const validationError = validateImageFile(file);
+  if (validationError) {
+    picker.value = "";
+    $("status").textContent = validationError;
+    return;
   }
+  sourceType = "upload";
+  loadPhoto(URL.createObjectURL(file), file.name, true);
 });
 controls.addEventListener("change", resetResults);
 $("confidence").addEventListener("input", () => {
@@ -883,15 +918,21 @@ $("detect").addEventListener("click", async () => {
     boxes.sort((a, b) => b.score - a.score);
     display(boxes);
     const inferenceMs = performance.now() - startedAt;
+    const ms = Math.round(inferenceMs);
+    const summary = formatCountsSummary(boxes);
     const savedId = await saveDetection(
       isBatch ? "all-detectors" : selection[0].id,
       threshold,
       inferenceMs,
       boxes
     );
-    $("status").textContent = boxes.length
-      ? (savedId ? "Detection complete and saved." : "Detection complete (sign in to save history).")
-      : "No objects met this threshold.";
+    if (!boxes.length) {
+      $("status").textContent = `No objects met this threshold (${ms} ms).`;
+    } else if (savedId) {
+      $("status").textContent = `Detection complete and saved (${ms} ms) — ${summary}.`;
+    } else {
+      $("status").textContent = `Detection complete (${ms} ms) — ${summary}. Sign in to save history.`;
+    }
   } catch (e) {
     $("status").textContent = "Detection failed. Check the model file and runtime in Network. " + e.message;
   } finally {
